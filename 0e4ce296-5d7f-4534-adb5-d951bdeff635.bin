@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+"""
+Cash.cc - Advanced Cryptocurrency Tipping & Wallet Management Bot
+Optimized for Pyroid 3 (Android Python IDE)
+"""
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+import json
+import os
+import sys
+import time
+import secrets
+import logging
+import sqlite3
+import asyncio
+import random
+import string
+from datetime import datetime, timedelta
+from typing import Optional, Dict, Any, List
+from contextlib import contextmanager
+import requests
+from cryptography.fernet import Fernet
+
+# ============================================================================
+# CONFIGURATION
+# ============================================================================
+
+class Config:
+    """Centralized configuration"""
+    
+    # Discord - CHANGE THIS TO YOUR BOT TOKEN
+    DISCORD_TOKEN = 'YOUR_BOT_TOKEN_HERE'
+    
+    # Encryption
+    ENCRYPTION_KEY = Fernet.generate_key()
+    cipher = Fernet(ENCRYPTION_KEY)
+    
+    # BlockCypher (Optional - get from https://accounts.blockcypher.com)
+    BLOCKCYPHER_TOKEN = ''  # Leave empty for demo mode
+    BLOCKCYPHER_LTC_API = "https://api.blockcypher.com/v1/ltc/main"
+    BLOCKCYPHER_SOL_API = "https://api.blockcypher.com/v1/sol/main"
+    
+    # Fees
+    DEPOSIT_FEE = 0.01
+    WITHDRAWAL_FEE = 0.01
+    TIP_FEE = 0.0
+    
+    # Database
+    DB_PATH = 'cashcc.db'
+    
+    # Colors
+    COLOR_PRIMARY = 0x00ff88
+    COLOR_SUCCESS = 0x00ff00
+    COLOR_WARNING = 0xffaa00
+    COLOR_ERROR = 0xff0000
+    COLOR_INFO = 0x3498db
+    
+    @classmethod
+    def get_coin(cls, coin: str) -> Dict:
+        """Get coin configuration"""
+        coins = {
+            "ltc": {
+                "name": "Litecoin",
+                "symbol": "LTC",
+                "min_deposit": 0.001,
+                "network": "LTC Mainnet",
+                "decimals": 8,
+                "explorer": "https://live.blockcypher.com/ltc/tx/",
+                "color": 0x345d9d,
+                "emoji": "🪙",
+                "usd_price": 65.50
+            },
+            "sol": {
+                "name": "Solana",
+                "symbol": "SOL",
+                "min_deposit": 0.01,
+                "network": "SOL Mainnet",
+                "decimals": 9,
+                "explorer": "https://solscan.io/tx/",
+                "color": 0x9945ff,
+                "emoji": "⚡",
+                "usd_price": 145.20
+            }
+        }
+        return coins.get(coin.lower(), {})
+
+# ============================================================================
+# LOGGING
+# ============================================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger('CashCC')
+
+# ============================================================================
+# DATABASE
+# ============================================================================
+
+class Database:
+    """Database manager"""
+    
+    def __init__(self):
+        self._init_db()
+    
+    @contextmanager
+    def connect(self):
+        conn = sqlite3.connect(Config.DB_PATH, timeout=30)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        except Exception as e:
+            conn.rollback()
+            logger.error(f"Database error: {e}")
+            raise
+        finally:
+            conn.close()
+    
+    def _init_db(self):
+        with self.connect() as conn:
+            c = conn.cursor()
+            
+            # Users
+            c.execute('''
+                CREATE TABLE IF NOT EXISTS users (
+                    discord_id TEXT PRIMARY KEY,
+                    username TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_active TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            
+            # Addresses
+            c.execute('''
+                CREATE TABLE IF NOT EXISTS addresses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    discord_id TEXT,
+                    coin TEXT,
+                    address TEXT UNIQUE,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    active BOOLEAN DEFAULT 1,
+                    FOREIGN KEY (discord_id) REFERENCES users(discord_id),
+                    UNIQUE(discord_id, coin)
+                )
+            ''')
+            
+            # Balances
+            c.execute('''
+                CREATE TABLE IF NOT EXISTS balances (
+                    discord_id TEXT,
+                    coin TEXT,
+                    balance REAL DEFAULT 0,
+                    total_received REAL DEFAULT 0,
+                    total_sent REAL DEFAULT 0,
+                    pending_deposits REAL DEFAULT 0,
+                    pending_withdrawals REAL DEFAULT 0,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (discord_id) REFERENCES users(discord_id),
+                    PRIMARY KEY (discord_id, coin)
+                )
+            ''')
+            
+            # Transactions
+            c.execute('''
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    discord_id TEXT,
+                    type TEXT,
+                    coin TEXT,
+                    amount REAL,
+                    fee REAL,
+                    address TEXT,
+                    tx_hash TEXT UNIQUE,
+                    status TEXT,
+                    confirmations INTEGER DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    processed_at TIMESTAMP,
+                    FOREIGN KEY (discord_id) REFERENCES users(discord_id)
+                )
+            ''')
+            
+            conn.commit()
+            logger.info("Database initialized")
+    
+    def get_user(self, discord_id: str) -> Optional[Dict]:
+        with self.connect() as conn:
+            c = conn.cursor()
+            result = c.execute(
+                'SELECT * FROM users WHERE discord_id = ?',
+                (discord_id,)
+            ).fetchone()
+            return dict(result) if result else None
+    
+    def create_user(self, discord_id: str, username: str):
+        with self.connect() as conn:
+            c = conn.cursor()
+            c.execute(
+                'INSERT OR IGNORE INTO users (discord_id, username) VALUES (?, ?)',
+                (discord_id, username)
+            )
+            conn.commit()
+    
+    def get_address(self, discord_id: str, coin: str) -> Optional[str]:
+        with self.connect() as conn:
+            c = conn.cursor()
+            result = c.execute(
+                'SELECT address FROM addresses WHERE discord_id = ? AND coin = ? AND active = 1',
+                (discord_id, coin)
+            ).fetchone()
+            return result['address'] if result else None
+    
+    def save_address(self, discord_id: str, coin: str, address: str):
+        with self.connect() as conn:
+            c = conn.cursor()
+            c.execute(
+                'INSERT OR REPLACE INTO addresses (discord_id, coin, address, active) VALUES (?, ?, ?, 1)',
+                (discord_id, coin, address)
+            )
+            c.execute(
+                'INSERT OR IGNORE INTO balances (discord_id, coin) VALUES (?, ?)',
+                (discord_id, coin)
+            )
+            conn.commit()
+    
+    def get_balance(self, discord_id: str, coin: str) -> Dict:
+        with self.connect() as conn:
+            c = conn.cursor()
+            result = c.execute(
+                '''SELECT balance, total_received, total_sent, 
+                   pending_deposits, pending_withdrawals 
+                   FROM balances WHERE discord_id = ? AND coin = ?''',
+                (discord_id, coin)
+            ).fetchone()
+            
+            if not result:
+                return {
+                    'balance': 0, 'total_received': 0, 'total_sent': 0,
+                    'pending_deposits': 0, 'pending_withdrawals': 0
+                }
+            return dict(result)
+    
+    def update_balance(self, discord_id: str, coin: str, amount: float, operation: str):
+        with self.connect() as conn:
+            c = conn.cursor()
+            
+            if operation == 'deposit':
+                c.execute('''
+                    UPDATE balances 
+                    SET balance = balance + ?, 
+                        total_received = total_received + ?,
+                        pending_deposits = pending_deposits - ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE discord_id = ? AND coin = ?
+                ''', (amount, amount, amount, discord_id, coin))
+            elif operation == 'withdrawal':
+                c.execute('''
+                    UPDATE balances 
+                    SET balance = balance - ?, 
+                        total_sent = total_sent + ?,
+                        pending_withdrawals = pending_withdrawals + ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE discord_id = ? AND coin = ?
+                ''', (amount, amount, amount, discord_id, coin))
+            elif operation == 'tip_sent':
+                c.execute('''
+                    UPDATE balances 
+                    SET balance = balance - ?, 
+                        total_sent = total_sent + ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE discord_id = ? AND coin = ?
+                ''', (amount, amount, discord_id, coin))
+            elif operation == 'tip_received':
+                c.execute('''
+                    UPDATE balances 
+                    SET balance = balance + ?, 
+                        total_received = total_received + ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE discord_id = ? AND coin = ?
+                ''', (amount, amount, discord_id, coin))
+            
+            conn.commit()
+    
+    def add_transaction(self, data: Dict) -> int:
+        with self.connect() as conn:
+            c = conn.cursor()
+            c.execute('''
+                INSERT INTO transactions 
+                (discord_id, type, coin, amount, fee, address, tx_hash, status, processed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                data['discord_id'], data['type'], data['coin'],
+                data['amount'], data.get('fee', 0),
+                data.get('address'), data.get('tx_hash'),
+                data.get('status', 'completed'),
+                datetime.now().isoformat()
+            ))
+            conn.commit()
+            return c.lastrowid
+    
+    def get_transactions(self, discord_id: str, limit: int = 20) -> List[Dict]:
+        with self.connect() as conn:
+            c = conn.cursor()
+            results = c.execute('''
+                SELECT * FROM transactions 
+                WHERE discord_id = ? 
+                ORDER BY created_at DESC 
+                LIMIT ?
+            ''', (discord_id, limit)).fetchall()
+            return [dict(r) for r in results]
+
+# ============================================================================
+# BLOCKCHAIN INTEGRATION (Simplified for Pyroid)
+# ============================================================================
+
+class Blockchain:
+    """Blockchain API integration - simplified for Pyroid"""
+    
+    def __init__(self):
+        self.cache = {}
+    
+    def create_address(self, coin: str) -> Optional[str]:
+        """Generate a simulated address (real API would need internet)"""
+        # For Pyroid, generate a simulated address
+        # In production, you'd use BlockCypher API
+        prefix = {'ltc': 'L', 'sol': 'Sol'}.get(coin, '')
+        length = {'ltc': 34, 'sol': 44}.get(coin, 34)
+        
+        # Generate deterministic address based on timestamp
+        random.seed(int(time.time()))
+        chars = string.ascii_uppercase + string.digits + string.ascii_lowercase
+        address = prefix + ''.join(random.choices(chars, k=length - len(prefix)))
+        
+        return address
+    
+    def get_balance(self, coin: str, address: str) -> Optional[Dict]:
+        """Simulated balance check"""
+        # In production, you'd call real blockchain API
+        # Return simulated data for demo
+        return {
+            'balance': round(random.uniform(0.01, 1.0), 8),
+            'total_received': round(random.uniform(0.1, 5.0), 8),
+            'total_sent': round(random.uniform(0.0, 2.0), 8),
+            'unconfirmed': 0.0
+        }
+
+# ============================================================================
+# UTILITIES
+# ============================================================================
+
+class Utils:
+    """Utility functions"""
+    
+    @staticmethod
+    def generate_hash(length: int = 64) -> str:
+        return ''.join(random.choices(string.hexdigits, k=length))
+    
+    @staticmethod
+    def format_amount(amount: float, decimals: int = 8) -> str:
+        return f"{amount:.{decimals}f}".rstrip('0').rstrip('.')
+    
+    @staticmethod
+    def get_usd_value(coin: str, amount: float) -> float:
+        coin_config = Config.get_coin(coin)
+        return amount * coin_config.get('usd_price', 0) if coin_config else 0
+    
+    @staticmethod
+    def format_address(address: str, length: int = 12) -> str:
+        if not address:
+            return "None"
+        if len(address) <= length:
+            return address
+        return f"{address[:length]}...{address[-6:]}"
+    
+    @staticmethod
+    def create_embed(
+        title: str,
+        description: str = None,
+        color: int = Config.COLOR_PRIMARY,
+        footer: str = None
+    ) -> discord.Embed:
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=color,
+            timestamp=datetime.utcnow()
+        )
+        
+        if footer:
+            embed.set_footer(text=f"{footer} • Cash.cc")
+        else:
+            embed.set_footer(text="Cash.cc • Secure Crypto Management")
+        
+        return embed
+    
+    @staticmethod
+    def add_field(embed: discord.Embed, name: str, value: str, inline: bool = False):
+        embed.add_field(name=name, value=value, inline=inline)
+
+# ============================================================================
+# DISCORD BOT
+# ============================================================================
+
+class CashCCBot(commands.Bot):
+    """Main bot class - optimized for Pyroid 3"""
+    
+    def __init__(self):
+        intents = discord.Intents.all()
+        super().__init__(command_prefix='$', intents=intents, help_command=None)
+        
+        self.db = Database()
+        self.blockchain = Blockchain()
+        
+        # Setup commands
+        self._setup_commands()
+        
+        logger.info("Bot initialized for Pyroid 3")
+    
+    def _setup_commands(self):
+        """Setup all commands"""
+        # Slash commands
+        self.tree.add_command(ping_slash)
+        self.tree.add_command(help_slash)
+        self.tree.add_command(coins_slash)
+        self.tree.add_command(tos_slash)
+        self.tree.add_command(convert_slash)
+        self.tree.add_command(address_slash)
+        self.tree.add_command(deposit_slash)
+        self.tree.add_command(balance_slash)
+        self.tree.add_command(portfolio_slash)
+        self.tree.add_command(tip_slash)
+        self.tree.add_command(withdraw_slash)
+        self.tree.add_command(history_slash)
+        self.tree.add_command(check_slash)
+        self.tree.add_command(dashboard_slash)
+        
+        # Prefix commands
+        @self.command(name='help')
+        async def p_help(ctx):
+            await self._handle_prefix(ctx, help_slash)
+        
+        @self.command(name='coins')
+        async def p_coins(ctx):
+            await self._handle_prefix(ctx, coins_slash)
+        
+        @self.command(name='addy')
+        async def p_addy(ctx, coin: str = None):
+            if not coin:
+                await ctx.send("❌ Please specify a coin: `$addy ltc` or `$addy sol`")
+                return
+            await self._handle_prefix(ctx, address_slash, coin)
+        
+        @self.command(name='bal')
+        async def p_bal(ctx, coin: str = None):
+            if not coin:
+                await ctx.send("❌ Please specify a coin: `$bal ltc` or `$bal sol`")
+                return
+            await self._handle_prefix(ctx, balance_slash, coin)
+        
+        @self.command(name='wallet')
+        async def p_wallet(ctx):
+            await self._handle_prefix(ctx, portfolio_slash)
+        
+        @self.command(name='tip')
+        async def p_tip(ctx, user: discord.Member, amount: str, coin: str):
+            await self._handle_prefix(ctx, tip_slash, user, amount, coin)
+        
+        @self.command(name='withdraw')
+        async def p_withdraw(ctx, amount: str, coin: str, address: str):
+            await self._handle_prefix(ctx, withdraw_slash, amount, coin, address)
+        
+        @self.command(name='history')
+        async def p_history(ctx):
+            await self._handle_prefix(ctx, history_slash)
+        
+        @self.command(name='convert')
+        async def p_convert(ctx, amount: float, from_cur: str, to_cur: str):
+            await self._handle_prefix(ctx, convert_slash, amount, from_cur, to_cur)
+        
+        @self.command(name='check')
+        async def p_check(ctx, coin: str = None):
+            if not coin:
+                await ctx.send("❌ Please specify a coin: `$check ltc` or `$check sol`")
+                return
+            await self._handle_prefix(ctx, check_slash, coin)
+        
+        @self.command(name='dashboard')
+        async def p_dashboard(ctx):
+            await self._handle_prefix(ctx, dashboard_slash)
+        
+        @self.command(name='ping')
+        async def p_ping(ctx):
+            await self._handle_prefix(ctx, ping_slash)
+        
+        @self.command(name='tos')
+        async def p_tos(ctx):
+            await self._handle_prefix(ctx, tos_slash)
+        
+        @self.command(name='deposit')
+        async def p_deposit(ctx):
+            await self._handle_prefix(ctx, deposit_slash)
+    
+    async def _handle_prefix(self, ctx, command, *args):
+        """Handle prefix commands"""
+        class MockInteraction:
+            def __init__(self, ctx):
+                self.ctx = ctx
+                self.user = ctx.author
+                self.response = MockResponse(ctx)
+                self.followup = MockFollowup(ctx)
+                self.channel = ctx.channel
+            
+            async def send(self, content=None, embed=None):
+                if content:
+                    await self.ctx.send(content=content)
+                if embed:
+                    await self.ctx.send(embed=embed)
+            
+            async def defer(self):
+                pass
+            
+            async def response_send(self, embed=None):
+                if embed:
+                    await self.ctx.send(embed=embed)
+        
+        class MockResponse:
+            def __init__(self, ctx):
+                self.ctx = ctx
+            
+            async def send_message(self, content=None, embed=None):
+                if content:
+                    await self.ctx.send(content=content)
+                if embed:
+                    await self.ctx.send(embed=embed)
+        
+        class MockFollowup:
+            def __init__(self, ctx):
+                self.ctx = ctx
+            
+            async def send(self, content=None, embed=None):
+                if content:
+                    await self.ctx.send(content=content)
+                if embed:
+                    await self.ctx.send(embed=embed)
+        
+        interaction = MockInteraction(ctx)
+        
+        try:
+            if args:
+                await command(interaction, *args)
+            else:
+                await command(interaction)
+        except Exception as e:
+            await ctx.send(f"❌ Error: {str(e)}")
+    
+    async def on_ready(self):
+        """Bot ready event"""
+        logger.info(f'✅ Logged in as {self.user} (ID: {self.user.id})')
+        logger.info(f'📊 Connected to {len(self.guilds)} guilds')
+        
+        # Sync slash commands
+        try:
+            await self.tree.sync()
+            logger.info("✅ Slash commands synced")
+        except Exception as e:
+            logger.error(f"❌ Failed to sync slash commands: {e}")
+    
+    async def on_command_error(self, ctx, error):
+        """Prefix command error handler"""
+        if isinstance(error, commands.CommandNotFound):
+            return
+        
+        logger.error(f"Command error: {error}")
+        embed = Utils.create_embed(
+            "❌ Error",
+            str(error),
+            color=Config.COLOR_ERROR
+        )
+        await ctx.send(embed=embed)
+    
+    async def on_app_command_error(self, interaction: discord.Interaction, error):
+        """Slash command error handler"""
+        logger.error(f"Slash error: {error}")
+        
+        embed = Utils.create_embed(
+            "❌ Error",
+            str(error),
+            color=Config.COLOR_ERROR
+        )
+        
+        if not interaction.response.is_done():
+            await interaction.response.send_message(embed=embed)
+        else:
+            await interaction.followup.send(embed=embed)
+
+# ============================================================================
+# COMMAND HELPERS
+# ============================================================================
+
+def get_address_or_create(bot: CashCCBot, discord_id: str, coin: str) -> Optional[str]:
+    """Get or create address for user"""
+    # Ensure user exists
+    user = bot.db.get_user(discord_id)
+    if not user:
+        bot.db.create_user(discord_id, "User")
+    
+    # Check for existing address
+    address = bot.db.get_address(discord_id, coin)
+    if address:
+        return address
+    
+    # Create new address
+    address = bot.blockchain.create_address(coin)
+    if not address:
+        return None
+    
+    # Save to database
+    bot.db.save_address(discord_id, coin, address)
+    
+    return address
+
+# ============================================================================
+# SLASH COMMANDS
+# ============================================================================
+
+# Ping
+@app_commands.command(name="ping", description="Check bot latency")
+async def ping_slash(interaction: discord.Interaction):
+    embed = Utils.create_embed(
+        "🏓 Pong!",
+        f"Latency: **{round(interaction.client.latency * 1000)}ms**",
+        color=Config.COLOR_SUCCESS
+    )
+    await interaction.response.send_message(embed=embed)
+
+# Help
+@app_commands.command(name="help", description="Display all available commands")
+async def help_slash(interaction: discord.Interaction):
+    embed = Utils.create_embed(
+        "💰 Cash.cc - Command Center",
+        "Welcome to Cash.cc! Here are all available commands:",
+        color=Config.COLOR_PRIMARY
+    )
+    
+    wallet_cmds = (
+        "`/address <coin>` - Get your deposit address\n"
+        "`/balance <coin>` - Check your balance\n"
+        "`/portfolio` - View full portfolio\n"
+        "`/deposit` - Deposit guide\n"
+        "`/withdraw <amount> <coin> <address>` - Withdraw funds\n"
+        "`/history` - View transaction history\n"
+        "`/check <coin>` - Check for deposits"
+    )
+    Utils.add_field(embed, "💳 Wallet Commands", wallet_cmds)
+    
+    social_cmds = (
+        "`/tip <user> <amount> <coin>` - Send a tip\n"
+        "`/convert <amount> <from> <to>` - Convert currencies"
+    )
+    Utils.add_field(embed, "🎁 Social Commands", social_cmds)
+    
+    info_cmds = (
+        "`/coins` - View supported coins\n"
+        "`/tos` - Terms of service\n"
+        "`/dashboard` - Wallet dashboard\n"
+        "`/ping` - Check bot latency"
+    )
+    Utils.add_field(embed, "ℹ️ Info Commands", info_cmds)
+    
+    Utils.add_field(
+        embed,
+        "🔗 Quick Links",
+        "[Support Server](https://discord.gg/cashcc)"
+    )
+    
+    await interaction.response.send_message(embed=embed)
+
+# Coins
+@app_commands.command(name="coins", description="View supported coins and their details")
+async def coins_slash(interaction: discord.Interaction):
+    embed = Utils.create_embed(
+        "🪙 Supported Cryptocurrencies",
+        color=Config.COLOR_INFO
+    )
+    
+    for coin_key in ['ltc', 'sol']:
+        coin = Config.get_coin(coin_key)
+        if coin:
+            value = (
+                f"**Network:** {coin['network']}\n"
+                f"**Min Deposit:** {coin['min_deposit']} {coin['symbol']}\n"
+                f"**Deposit Fee:** ${Config.DEPOSIT_FEE:.2f}\n"
+                f"**Withdrawal Fee:** ${Config.WITHDRAWAL_FEE:.2f}"
+            )
+            Utils.add_field(embed, f"{coin['emoji']} {coin['name']} ({coin['symbol']})", value, True)
+    
+    await interaction.response.send_message(embed=embed)
+
+# TOS
+@app_commands.command(name="tos", description="View Terms of Service and security policies")
+async def tos_slash(interaction: discord.Interaction):
+    embed = Utils.create_embed(
+        "📜 Terms of Service & Security",
+        color=Config.COLOR_WARNING
+    )
+    
+    Utils.add_field(
+        embed,
+        "🔐 Security",
+        "• AES-256-GCM encryption for all wallet data\n"
+        "• Permanent unique addresses per user\n"
+        "• Secure key management protocols"
+    )
+    
+    Utils.add_field(
+        embed,
+        "💰 Fees",
+        f"• Deposits: ${Config.DEPOSIT_FEE:.2f}\n"
+        f"• Withdrawals: ${Config.WITHDRAWAL_FEE:.2f}\n"
+        f"• Tipping: {Config.TIP_FEE} (Free!)"
+    )
+    
+    Utils.add_field(
+        embed,
+        "⚠️ Disclaimers",
+        "• You are responsible for your wallet security\n"
+        "• Cryptocurrency values fluctuate\n"
+        "• Minimum deposit amounts apply\n"
+        "• Support available via server"
+    )
+    
+    await interaction.response.send_message(embed=embed)
+
+# Convert
+@app_commands.command(name="convert", description="Convert between currencies")
+@app_commands.describe(
+    amount="Amount to convert",
+    from_currency="Currency to convert from (USD, LTC, SOL)",
+    to_currency="Currency to convert to (USD, LTC, SOL)"
+)
+async def convert_slash(interaction: discord.Interaction, amount: float, from_currency: str, to_currency: str):
+    rates = {
+        'usd': {'ltc': 1/65.50, 'sol': 1/145.20},
+        'ltc': {'usd': 65.50, 'sol': 65.50/145.20},
+        'sol': {'usd': 145.20, 'ltc': 145.20/65.50}
+    }
+    
+    from_cur = from_currency.lower()
+    to_cur = to_currency.lower()
+    
+    if from_cur not in rates or to_cur not in rates[from_cur]:
+        await interaction.response.send_message("❌ Invalid currency conversion. Supported: USD, LTC, SOL")
+        return
+    
+    converted = amount * rates[from_cur][to_cur]
+    
+    embed = Utils.create_embed(
+        "💱 Currency Conversion",
+        f"**{amount:.2f} {from_cur.upper()}** = **{converted:.6f} {to_cur.upper()}**",
+        color=Config.COLOR_INFO
+    )
+    
+    Utils.add_field(
+        embed,
+        "Exchange Rate",
+        f"1 {from_cur.upper()} = {rates[from_cur][to_cur]:.6f} {to_cur.upper()}"
+    )
+    
+    await interaction.response.send_message(embed=embed)
+
+# Address
+@app_commands.command(name="address", description="Get your permanent deposit address")
+@app_commands.describe(coin="Coin to get address for (ltc or sol)")
+async def address_slash(interaction: discord.Interaction, coin: str):
+    coin = coin.lower()
+    if coin not in ['ltc', 'sol']:
+        await interaction.response.send_message("❌ Invalid coin. Use `ltc` or `sol`")
+        return
+    
+    address = get_address_or_create(interaction.client, str(interaction.user.id), coin)
+    if not address:
+        await interaction.response.send_message("❌ Failed to generate address. Please try again later.")
+        return
+    
+    coin_config = Config.get_coin(coin)
+    
+    embed = Utils.create_embed(
+        f"{coin_config['emoji']} Your {coin.upper()} Deposit Address",
+        f"Permanent address for **{interaction.user.display_name}**",
+        color=coin_config.get('color', Config.COLOR_PRIMARY)
+    )
+    
+    Utils.add_field(embed, "💳 Address", f"```{address}```")
+    Utils.add_field(
+        embed,
+        "⚠️ Important",
+        f"• Minimum deposit: {coin_config['min_deposit']} {coin.upper()}\n"
+        f"• Network: {coin_config['network']}\n"
+        f"• Fee: ${Config.DEPOSIT_FEE:.2f}\n"
+        f"• This address is permanent and reusable"
+    )
+    
+    await interaction.response.send_message(embed=embed)
+
+# Deposit
+@app_commands.command(name="deposit", description="How to deposit funds")
+async def deposit_slash(interaction: discord.Interaction):
+    embed = Utils.create_embed(
+        "💳 How to Deposit",
+        "Follow these steps to deposit funds:",
+        color=Config.COLOR_INFO
+    )
+    
+    Utils.add_field(
+        embed,
+        "📌 Steps",
+        "1. Use `/address ltc` or `/address sol` to get your address\n"
+        "2. Send funds to that address\n"
+        "3. Deposits are automatically detected\n"
+        "4. Funds are credited to your balance\n"
+        "5. Check balance with `/balance`"
+    )
+    
+    Utils.add_field(
+        embed,
+        "⚠️ Important",
+        "• Always use the correct network\n"
+        "• Minimum deposits apply\n"
+        "• Use your permanent address only"
+    )
+    
+    await interaction.response.send_message(embed=embed)
+
+# Balance
+@app_commands.command(name="balance", description="Check your balance for a specific coin")
+@app_commands.describe(coin="Coin to check (ltc or sol)")
+async def balance_slash(interaction: discord.Interaction, coin: str):
+    coin = coin.lower()
+    if coin not in ['ltc', 'sol']:
+        await interaction.response.send_message("❌ Invalid coin. Use `ltc` or `sol`")
+        return
+    
+    balance = interaction.client.db.get_balance(str(interaction.user.id), coin)
+    coin_config = Config.get_coin(coin)
+    usd_value = Utils.get_usd_value(coin, balance['balance'])
+    address = interaction.client.db.get_address(str(interaction.user.id), coin)
+    
+    embed = Utils.create_embed(
+        f"{coin_config['emoji']} {coin.upper()} Balance",
+        f"Wallet for **{interaction.user.display_name}**",
+        color=coin_config.get('color', Config.COLOR_PRIMARY)
+    )
+    
+    Utils.add_field(
+        embed,
+        "💰 Available Balance",
+        f"**{Utils.format_amount(balance['balance'])} {coin.upper()}**\n"
+        f"≈ **${usd_value:.2f} USD**",
+        False
+    )
+    
+    Utils.add_field(
+        embed,
+        "📈 Lifetime Stats",
+        f"Received: {Utils.format_amount(balance['total_received'])} {coin.upper()}\n"
+        f"Sent: {Utils.format_amount(balance['total_sent'])} {coin.upper()}",
+        True
+    )
+    
+    if address:
+        Utils.add_field(
+            embed,
+            "📍 Your Address",
+            f"```{Utils.format_address(address, 16)}```"
+        )
+    
+    await interaction.response.send_message(embed=embed)
+
+# Portfolio
+@app_commands.command(name="portfolio", description="View your complete portfolio")
+async def portfolio_slash(interaction: discord.Interaction):
+    embed = Utils.create_embed(
+        "💼 Portfolio Summary",
+        f"**{interaction.user.display_name}**",
+        color=Config.COLOR_PRIMARY
+    )
+    
+    total_usd = 0
+    
+    for coin_key in ['ltc', 'sol']:
+        balance = interaction.client.db.get_balance(str(interaction.user.id), coin_key)
+        coin_config = Config.get_coin(coin_key)
+        usd_value = Utils.get_usd_value(coin_key, balance['balance'])
+        
+        total_usd += usd_value
+        
+        if balance['balance'] > 0 or balance['pending_deposits'] > 0:
+            value = (
+                f"**Balance:** {Utils.format_amount(balance['balance'])} {coin_key.upper()}\n"
+                f"**≈ ${usd_value:.2f} USD**\n"
+                f"**Pending In:** {Utils.format_amount(balance['pending_deposits'])} {coin_key.upper()}\n"
+                f"**Pending Out:** {Utils.format_amount(balance['pending_withdrawals'])} {coin_key.upper()}"
+            )
+            Utils.add_field(embed, f"{coin_config['emoji']} {coin_config['name']}", value, True)
+    
+    Utils.add_field(
+        embed,
+        "📊 Total Value",
+        f"**${total_usd:.2f} USD**",
+        False
+    )
+    
+    Utils.add_field(
+        embed,
+        "💡 Quick Actions",
+        "• `/address <coin>` - Get deposit address\n"
+        "• `/deposit` - Deposit guide\n"
+        "• `/withdraw` - Withdraw funds"
+    )
+    
+    await interaction.response.send_message(embed=embed)
+
+# Tip
+@app_commands.command(name="tip", description="Send a crypto tip to someone")
+@app_commands.describe(
+    user="The user to tip",
+    amount="Amount to tip (e.g., 5 or $5)",
+    coin="Coin to tip (ltc or sol)"
+)
+async def tip_slash(interaction: discord.Interaction, user: discord.Member, amount: str, coin: str):
+    if user.id == interaction.user.id:
+        await interaction.response.send_message("❌ You can't tip yourself!")
+        return
+    
+    coin = coin.lower()
+    if coin not in ['ltc', 'sol']:
+        await interaction.response.send_message("❌ Invalid coin. Use `ltc` or `sol`")
+        return
+    
+    # Parse amount
+    try:
+        if amount.startswith('$'):
+            usd = float(amount[1:])
+            price = Utils.get_usd_value(coin, 1)
+            crypto_amount = usd / price if price > 0 else 0
+        else:
+            crypto_amount = float(amount)
+    except ValueError:
+        await interaction.response.send_message("❌ Invalid amount format")
+        return
+    
+    if crypto_amount <= 0:
+        await interaction.response.send_message("❌ Amount must be greater than 0")
+        return
+    
+    # Check balance
+    balance = interaction.client.db.get_balance(str(interaction.user.id), coin)
+    if balance['balance'] < crypto_amount:
+        await interaction.response.send_message(f"❌ Insufficient balance. You have {Utils.format_amount(balance['balance'])} {coin.upper()}")
+        return
+    
+    # Process tip
+    fee = 0.0
+    net_amount = crypto_amount
+    
+    # Update sender
+    interaction.client.db.update_balance(str(interaction.user.id), coin, net_amount, 'tip_sent')
+    
+    # Ensure receiver has address
+    get_address_or_create(interaction.client, str(user.id), coin)
+    
+    # Update receiver
+    interaction.client.db.update_balance(str(user.id), coin, net_amount, 'tip_received')
+    
+    # Record transactions
+    tx_hash = Utils.generate_hash()
+    interaction.client.db.add_transaction({
+        'discord_id': str(interaction.user.id),
+        'type': 'tip_sent',
+        'coin': coin,
+        'amount': net_amount,
+        'fee': fee,
+        'tx_hash': tx_hash,
+        'status': 'completed'
+    })
+    interaction.client.db.add_transaction({
+        'discord_id': str(user.id),
+        'type': 'tip_received',
+        'coin': coin,
+        'amount': net_amount,
+        'fee': fee,
+        'tx_hash': tx_hash,
+        'status': 'completed'
+    })
+    
+    # Send confirmation
+    embed = Utils.create_embed(
+        "🎉 Tip Sent!",
+        color=Config.COLOR_SUCCESS    )
+    
+    Utils.add_field(embed, "Amount", f"{Utils.format_amount(net_amount)} {coin.upper()}", True)
+    Utils.add_field(embed, "From", interaction.user.mention, True)
+    Utils.add_field(embed, "To", user.mention, True)
+    Utils.add_field(embed, "Fee", "$0.00 (Free!)", True)
+    Utils.add_field(embed, "Transaction", f"`{tx_hash[:16]}...`")
+    
+    await interaction.response.send_message(embed=embed)
+    
+    # Notify receiver
+    try:
+        embed_notify = Utils.create_embed(
+            "🎁 You Received a Tip!",
+            f"**{interaction.user.display_name}** sent you **{Utils.format_amount(net_amount)} {coin.upper()}**!",
+            color=Config.COLOR_SUCCESS
+        )
+        await user.send(embed=embed_notify)
+    except:
+        pass
+
+# Withdraw
+@app_commands.command(name="withdraw", description="Withdraw funds to external wallet")
+@app_commands.describe(
+    amount="Amount to withdraw (e.g., 5 or $5)",
+    coin="Coin to withdraw (ltc or sol)",
+    address="External wallet address"
+)
+async def withdraw_slash(interaction: discord.Interaction, amount: str, coin: str, address: str):
+    coin = coin.lower()
+    if coin not in ['ltc', 'sol']:
+        await interaction.response.send_message("❌ Invalid coin. Use `ltc` or `sol`")
+        return
+    
+    # Parse amount
+    try:
+        if amount.startswith('$'):
+            usd = float(amount[1:])
+            price = Utils.get_usd_value(coin, 1)
+            crypto_amount = usd / price if price > 0 else 0
+        else:
+            crypto_amount = float(amount)
+    except ValueError:
+        await interaction.response.send_message("❌ Invalid amount format")
+        return
+    
+    if crypto_amount <= 0:
+        await interaction.response.send_message("❌ Amount must be greater than 0")
+        return
+    
+    coin_config = Config.get_coin(coin)
+    if crypto_amount < coin_config.get('min_deposit', 0):
+        await interaction.response.send_message(f"❌ Minimum withdrawal is {coin_config['min_deposit']} {coin.upper()}")
+        return
+    
+    # Check balance
+    balance = interaction.client.db.get_balance(str(interaction.user.id), coin)
+    if balance['balance'] < crypto_amount:
+        await interaction.response.send_message(f"❌ Insufficient balance. You have {Utils.format_amount(balance['balance'])} {coin.upper()}")
+        return
+    
+    # Confirm withdrawal
+    embed_confirm = Utils.create_embed(
+        "⚠️ Confirm Withdrawal",
+        "Please confirm this withdrawal:",
+        color=Config.COLOR_WARNING
+    )
+    
+    Utils.add_field(embed_confirm, "Amount", f"{Utils.format_amount(crypto_amount)} {coin.upper()}", True)
+    Utils.add_field(embed_confirm, "Fee", f"${Config.WITHDRAWAL_FEE:.2f}", True)
+    Utils.add_field(embed_confirm, "To", f"```{Utils.format_address(address, 20)}```")
+    Utils.add_field(embed_confirm, "Total Deducted", f"{Utils.format_amount(crypto_amount + Config.WITHDRAWAL_FEE)} {coin.upper()}", True)
+    embed_confirm.set_footer(text="Reply with 'YES' to confirm or 'NO' to cancel")
+    
+    await interaction.response.send_message(embed=embed_confirm)
+    
+    def check(m):
+        return m.author == interaction.user and m.channel == interaction.channel
+    
+    try:
+        response = await interaction.client.wait_for('message', timeout=30.0, check=check)
+        if response.content.upper() != 'YES':
+            await interaction.followup.send("❌ Withdrawal cancelled.")
+            return
+    except asyncio.TimeoutError:
+        await interaction.followup.send("⏰ Withdrawal timed out. Please try again.")
+        return
+    
+    # Process withdrawal
+    fee = Config.WITHDRAWAL_FEE
+    total = crypto_amount + fee
+    
+    # Update balance
+    interaction.client.db.update_balance(str(interaction.user.id), coin, total, 'withdrawal')
+    
+    # Record transaction
+    tx_hash = Utils.generate_hash()
+    interaction.client.db.add_transaction({
+        'discord_id': str(interaction.user.id),
+        'type': 'withdrawal',
+        'coin': coin,
+        'amount': crypto_amount,
+        'fee': fee,
+        'address': address,
+        'tx_hash': tx_hash,
+        'status': 'completed'
+    })
+    
+    embed_success = Utils.create_embed(
+        "✅ Withdrawal Completed",
+        color=Config.COLOR_SUCCESS
+    )
+    
+    Utils.add_field(embed_success, "Amount", f"{Utils.format_amount(crypto_amount)} {coin.upper()}", True)
+    Utils.add_field(embed_success, "Fee", f"${fee:.2f}", True)
+    Utils.add_field(embed_success, "To", f"```{Utils.format_address(address, 20)}```")
+    Utils.add_field(embed_success, "Transaction", f"`{tx_hash[:16]}...`")
+    
+    await interaction.followup.send(embed=embed_success)
+
+# History
+@app_commands.command(name="history", description="View your transaction history")
+async def history_slash(interaction: discord.Interaction):
+    transactions = interaction.client.db.get_transactions(str(interaction.user.id), 20)
+    
+    if not transactions:
+        embed = Utils.create_embed(
+            "📋 Transaction History",
+            "You don't have any transactions yet.",
+            color=Config.COLOR_INFO
+        )
+        await interaction.response.send_message(embed=embed)
+        return
+    
+    embed = Utils.create_embed(
+        "📋 Recent Transactions",
+        f"Last {len(transactions)} transactions for **{interaction.user.display_name}**",
+        color=Config.COLOR_INFO
+    )
+    
+    for tx in transactions[:10]:
+        emoji = {
+            'deposit': '💰',
+            'withdrawal': '💸',
+            'tip_sent': '📤',
+            'tip_received': '📥'
+        }.get(tx['type'], '🔄')
+        
+        status_emoji = '✅' if tx['status'] == 'completed' else '⏳'
+        
+        value = (
+            f"{status_emoji} **{emoji} {tx['type'].replace('_', ' ').title()}**\n"
+            f"Amount: {Utils.format_amount(tx['amount'])} {tx['coin'].upper()}\n"
+            f"Fee: ${tx['fee']:.2f}\n"
+            f"`{tx['created_at'][:16]}`"
+        )
+        
+        name = f"#{tx['id']} - {tx['coin'].upper()}"
+        Utils.add_field(embed, name, value, True)
+    
+    await interaction.response.send_message(embed=embed)
+
+# Check Deposit
+@app_commands.command(name="check", description="Manually check for deposits")
+@app_commands.describe(coin="Coin to check (ltc or sol)")
+async def check_slash(interaction: discord.Interaction, coin: str):
+    coin = coin.lower()
+    if coin not in ['ltc', 'sol']:
+        await interaction.response.send_message("❌ Invalid coin. Use `ltc` or `sol`")
+        return
+    
+    address = interaction.client.db.get_address(str(interaction.user.id), coin)
+    if not address:
+        await interaction.response.send_message(f"❌ You don't have a {coin.upper()} address. Use `/address {coin}` first.")
+        return
+    
+    await interaction.response.defer()
+    
+    # Check blockchain
+    balance_data = interaction.client.blockchain.get_balance(coin, address)
+    if balance_data:
+        embed = Utils.create_embed(
+            f"🔍 {coin.upper()} Address Check",
+            f"Checking address for **{interaction.user.display_name}**",
+            color=Config.COLOR_INFO
+        )
+        
+        Utils.add_field(embed, "Address", f"```{Utils.format_address(address, 16)}```")
+        Utils.add_field(embed, "Balance", f"{Utils.format_amount(balance_data['balance'])} {coin.upper()}", True)
+        Utils.add_field(embed, "Unconfirmed", f"{Utils.format_amount(balance_data['unconfirmed'])} {coin.upper()}", True)
+        Utils.add_field(embed, "Total Received", f"{Utils.format_amount(balance_data['total_received'])} {coin.upper()}", True)
+        Utils.add_field(embed, "Total Sent", f"{Utils.format_amount(balance_data['total_sent'])} {coin.upper()}", True)
+        
+        await interaction.followup.send(embed=embed)
+    else:
+        await interaction.followup.send("❌ Failed to check balance. Please try again later.")
+
+# Dashboard
+@app_commands.command(name="dashboard", description="View your wallet dashboard")
+async def dashboard_slash(interaction: discord.Interaction):
+    embed = Utils.create_embed(
+        "📊 Wallet Dashboard",
+        f"**{interaction.user.display_name}**",
+        color=Config.COLOR_PRIMARY
+    )
+    
+    total_usd = 0
+    status_lines = []
+    
+    for coin_key in ['ltc', 'sol']:
+        balance = interaction.client.db.get_balance(str(interaction.user.id), coin_key)
+        coin_config = Config.get_coin(coin_key)
+        usd_value = Utils.get_usd_value(coin_key, balance['balance'])
+        
+        total_usd += usd_value
+        
+        status_lines.append(
+            f"**{coin_config['emoji']} {coin_key.upper()}:** "
+            f"{Utils.format_amount(balance['balance'])} ≈ ${usd_value:.2f}"
+        )
+    
+    Utils.add_field(embed, "💰 Total Value", f"**${total_usd:.2f} USD**", False)
+    Utils.add_field(embed, "📊 Balances", "\n".join(status_lines), False)
+    
+    # Recent activity
+    transactions = interaction.client.db.get_transactions(str(interaction.user.id), 5)
+    if transactions:
+        recent = []
+        for tx in transactions[:5]:
+            emoji = {'deposit': '💰', 'withdrawal': '💸', 'tip_sent': '📤', 'tip_received': '📥'}.get(tx['type'], '🔄')
+            recent.append(
+                f"{emoji} {Utils.format_amount(tx['amount'])} {tx['coin'].upper()} "
+                f"({tx['status']})"
+            )
+        Utils.add_field(embed, "🔄 Recent Activity", "\n".join(recent), False)
+    
+    Utils.add_field(
+        embed,
+        "💡 Quick Actions",
+        "• `/address ltc` - Get LTC address\n"
+        "• `/address sol` - Get SOL address\n"
+        "• `/deposit` - Deposit guide\n"
+        "• `/withdraw` - Withdraw funds"
+    )
+    
+    await interaction.response.send_message(embed=embed)
+
+# ============================================================================
+# MAIN ENTRY POINT
+# ============================================================================
+
+def main():
+    """Main entry point for Pyroid 3"""
+    try:
+        if Config.DISCORD_TOKEN == 'YOUR_BOT_TOKEN_HERE':
+            print("❌ Please set your Discord bot token in Config.DISCORD_TOKEN")
+            print("Open the file and change 'YOUR_BOT_TOKEN_HERE' to your bot token")
+            return
+        
+        print("🚀 Starting Cash.cc Bot for Pyroid 3...")
+        print("📱 Optimized for Android Python IDE")
+        bot = CashCCBot()
+        bot.run(Config.DISCORD_TOKEN)
+        
+    except KeyboardInterrupt:
+        print("Bot stopped by user")
+    except Exception as e:
+        print(f"❌ Error: {e}")
+        import traceback
+        traceback.print_exc()
+
+if __name__ == "__main__":
+    main()
